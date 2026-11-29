@@ -2,6 +2,10 @@
 
 ### Unreleased
 
+* Fix `JSON::ResumableParser` rescanning an unfinished token from its start on every chunk, which made streaming a
+  single long string, number, whitespace run or comment cost CPU quadratic in its length (CWE-407): a resumed parse
+  now continues from the last byte it examined instead of starting the token over.
+
 ### 2026-11-24 (3.2.0)
 
 * The `script_safe: true` option of `JSON.generate` no longer escapes forward slashes `/`, and instead escapes script tag

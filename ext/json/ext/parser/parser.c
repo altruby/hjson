@@ -421,6 +421,42 @@ typedef struct JSON_ParserStruct {
     bool freeze;
 } JSON_ParserConfig;
 
+// What the scanner was in the middle of when the input ran out. A resumable
+// parse stops at a chunk boundary by rewinding the cursor to the start of the
+// incomplete token, so that #rest and #partial_value keep reporting it in full.
+// It records here how far the scan had got, so that the next chunk continues
+// from there: rescanning the token from its start on every chunk would make
+// streaming a single long token quadratic in its length.
+enum json_scan_kind {
+    JSON_SCAN_NONE = 0,        // nothing is suspended
+    JSON_SCAN_STRING,          // content of a string without escape sequences
+    JSON_SCAN_STRING_ESCAPED,  // content of a string with escape sequences
+    JSON_SCAN_NUMBER,          // digits of a number
+    JSON_SCAN_WHITESPACE,      // whitespace run following a '[' or '{'
+    JSON_SCAN_LINE_COMMENT,    // '//' comment
+    JSON_SCAN_BLOCK_COMMENT,   // '/*' comment
+};
+
+// Partially accumulated value of a number token that ran out of input.
+// `json_parse_number` keeps everything it needs to carry on decoding here, so
+// that a resumed parse does not have to re-read the digits it already consumed.
+enum json_number_phase {
+    JSON_NUMBER_INTEGER = 0,   // integer-part digits scanned
+    JSON_NUMBER_FRACTION,      // the '.' is consumed, fraction digits scanned
+    JSON_NUMBER_EXPONENT_SIGN, // the 'e' is consumed, an optional sign may follow
+    JSON_NUMBER_EXPONENT,      // exponent digits scanned
+};
+
+typedef struct json_number_scan_struct {
+    uint64_t mantissa;         // digits, accumulated as in json_parse_number
+    uint64_t abs_exponent;     // exponent digits, likewise
+    ssize_t mantissa_digits;   // number of digits in `mantissa`
+    ssize_t part_digits;       // number of digits scanned for the part in `phase`
+    ssize_t decimal_point_pos; // position of the '.' within `mantissa`, or -1
+    enum json_number_phase phase;
+    bool negative_exponent;
+} json_number_scan;
+
 typedef struct JSON_ParserStateStruct {
     VALUE *value_stack_handle;
     VALUE *frame_stack_handle;
@@ -433,6 +469,10 @@ typedef struct JSON_ParserStateStruct {
     int in_array;
     int current_nesting;
     VALUE parser;
+    enum json_scan_kind scan_kind;
+    size_t scan_resume;  // `scan_kind` was suspended here (offset from `start`)
+    size_t scan_comment; // comment kinds: offset of the comment's '/'
+    json_number_scan number;
 } JSON_ParserState;
 
 static json_frame_stack *json_frame_stack_spill(json_frame_stack *old_stack, VALUE *handle, json_frame_stack **stack_ref);
@@ -581,6 +621,22 @@ static inline char peek(JSON_ParserState *state)
         return 0;
     }
     return *state->cursor;
+}
+
+// The input ran out in the middle of a token: remember what was being scanned
+// and where the scan stopped, so that a resumed parse continues from there.
+// Positions are kept as offsets from `start` because the buffer may be moved or
+// trimmed by JSON::ResumableParser#<< before the parse is resumed. Only a
+// resumable parse (`state->parser`) ever suspends, and only it reads this back.
+ALWAYS_INLINE(static) void json_suspend_scan(JSON_ParserState *state, enum json_scan_kind kind, const char *resume)
+{
+    JSON_ASSERT(kind != JSON_SCAN_NONE);
+    JSON_ASSERT(resume >= state->start && resume <= state->end);
+
+    if (RB_LIKELY(state->parser)) {
+        state->scan_kind = kind;
+        state->scan_resume = resume - state->start;
+    }
 }
 
 static void cursor_position(JSON_ParserState *state, long *line_out, rb_len_t *column_out)
@@ -779,6 +835,61 @@ static uint32_t unescape_unicode(JSON_ParserState *state, const char *sp, const 
 
 static const rb_data_type_t JSON_ParserConfig_type;
 
+// Scans the body of a '//' comment. `state->cursor` points at its first byte,
+// or at the byte a previous chunk stopped on when resuming.
+NOINLINE(static) void json_eat_line_comment(JSON_ParserState *state, const char *rewind_pos)
+{
+    const char *newline = memchr(state->cursor, '\n', state->end - state->cursor);
+    if (RB_LIKELY(newline)) {
+        state->cursor = newline + 1;
+        return;
+    }
+
+    // The buffer end is only a chunk boundary, and the terminating newline may
+    // still arrive in a later chunk, so leave the comment unterminated instead
+    // of consuming to end as a one-shot parse would.
+    state->cursor = state->end;
+    if (state->parser) {
+        json_suspend_scan(state, JSON_SCAN_LINE_COMMENT, state->cursor);
+        raise_eos_error_at("unterminated comment, expected end of line", state, rewind_pos);
+    }
+}
+
+// Scans the body of a '/*' comment, up to and including its closing '*\/'.
+// `state->cursor` points just after the opening "/*", or at the byte a previous
+// chunk stopped on when resuming.
+NOINLINE(static) void json_eat_block_comment(JSON_ParserState *state, const char *rewind_pos)
+{
+    while (true) {
+        const char *next_match = memchr(state->cursor, '*', state->end - state->cursor);
+        if (RB_UNLIKELY(!next_match)) {
+            // Everything up to the end of the buffer has been scanned, so a
+            // resumed parse starts where this one stopped.
+            state->cursor = state->end;
+            break;
+        }
+
+        state->cursor = next_match + 1;
+        if (peek(state) == '/') {
+            state->cursor++;
+            return;
+        }
+
+        if (RB_UNLIKELY(state->cursor >= state->end)) {
+            // That '*' may be the start of the closing '*/', which the next
+            // chunk could complete: look at it again rather than scanning past
+            // it, or the '*/' would be missed.
+            state->cursor = next_match;
+            break;
+        }
+    }
+
+    if (state->parser) {
+        json_suspend_scan(state, JSON_SCAN_BLOCK_COMMENT, state->cursor);
+    }
+    raise_eos_error_at("unterminated comment, expected closing '*/'", state, rewind_pos);
+}
+
 NOINLINE(static) void
 json_eat_comments(JSON_ParserState *state, JSON_ParserConfig *config, const char *resume_pos)
 {
@@ -792,42 +903,40 @@ json_eat_comments(JSON_ParserState *state, JSON_ParserConfig *config, const char
     // the frame stack pass resume_pos so the rewind re-reads that token too.
     // Non-resumable error positions keep pointing at the comment either way.
     const char *rewind_pos = (state->parser && resume_pos) ? resume_pos : start;
+
+    // An earlier chunk may have stopped inside this very comment: the cursor was
+    // rewound to its '/' (or to the enclosing '[' or '{'), so carry on from the
+    // byte that chunk reached rather than rescanning the body.
+    if (RB_UNLIKELY(state->scan_kind == JSON_SCAN_LINE_COMMENT || state->scan_kind == JSON_SCAN_BLOCK_COMMENT)) {
+        JSON_ASSERT(state->scan_comment == (size_t)(start - state->start));
+
+        const enum json_scan_kind kind = state->scan_kind;
+        state->cursor = state->start + state->scan_resume;
+        state->scan_kind = JSON_SCAN_NONE;
+
+        if (kind == JSON_SCAN_LINE_COMMENT) {
+            json_eat_line_comment(state, rewind_pos);
+        } else {
+            json_eat_block_comment(state, rewind_pos);
+        }
+        return;
+    }
+
+    // Where this comment starts, so that a parse suspended inside it can be
+    // resumed from the enclosing '[' or '{' (see json_resume_container_scan).
+    state->scan_comment = start - state->start;
+
     state->cursor++;
 
     switch (peek(state)) {
-        case '/': {
-            const char *newline = memchr(state->cursor, '\n', state->end - state->cursor);
-            if (!newline) {
-                // state->parser marks resumable mode, where the buffer end is only a
-                // chunk boundary: the terminating newline may still arrive, so leave
-                // the comment unterminated instead of consuming to end as a one-shot
-                // parse would.
-                if (state->parser) {
-                    raise_eos_error_at("unterminated comment, expected end of line", state, rewind_pos);
-                }
-                state->cursor = state->end;
-            } else {
-                state->cursor = newline + 1;
-            }
-            break;
-        }
-        case '*': {
+        case '/':
             state->cursor++;
-
-            while (true) {
-                const char *next_match = memchr(state->cursor, '*', state->end - state->cursor);
-                if (!next_match) {
-                    raise_eos_error_at("unterminated comment, expected closing '*/'", state, rewind_pos);
-                }
-
-                state->cursor = next_match + 1;
-                if (peek(state) == '/') {
-                    state->cursor++;
-                    break;
-                }
-            }
+            json_eat_line_comment(state, rewind_pos);
             break;
-        }
+        case '*':
+            state->cursor++;
+            json_eat_block_comment(state, rewind_pos);
+            break;
         default:
             raise_parse_error_at("unexpected token %s", state, eos(state) ? rewind_pos : start, eos(state));
             break;
@@ -883,6 +992,39 @@ ALWAYS_INLINE(static) void
 json_eat_whitespace(JSON_ParserState *state, JSON_ParserConfig *config, bool include_comments)
 {
     json_eat_whitespace_resume_at(state, config, include_comments, NULL);
+}
+
+// Continues, from just after a '[' or '{', a whitespace run (and the comments
+// in it) that a previous chunk stopped in. `state->cursor` is at the bracket,
+// which was already consumed and rewound only to keep #rest reporting it.
+ALWAYS_INLINE(static) void json_resume_container_scan(JSON_ParserState *state)
+{
+    switch (state->scan_kind) {
+        case JSON_SCAN_WHITESPACE:
+            state->cursor = state->start + state->scan_resume;
+            state->scan_kind = JSON_SCAN_NONE;
+            break;
+
+        case JSON_SCAN_LINE_COMMENT:
+        case JSON_SCAN_BLOCK_COMMENT:
+            // Leave the comment pending: json_eat_comments resumes it from its
+            // '/', which is where the enclosing run stopped.
+            state->cursor = state->start + state->scan_comment;
+            break;
+
+        default:
+            state->cursor++;
+            break;
+    }
+}
+
+// Nothing but whitespace and comments has arrived since a '[' or '{', so the
+// container is not even started. Keep the buffer from the bracket, so that #rest
+// still reports it, but remember that its whitespace has been scanned.
+ALWAYS_INLINE(static) void json_suspend_container(JSON_ParserState *state, const char *bracket)
+{
+    json_suspend_scan(state, JSON_SCAN_WHITESPACE, state->cursor);
+    state->cursor = bracket;
 }
 
 static inline VALUE build_string(const char *start, const char *end, bool intern, bool symbolize)
@@ -951,6 +1093,12 @@ typedef struct _json_unescape_positions {
 
 static inline const char *json_next_backslash(const char *pe, const char *stringEnd, JSON_UnescapePositions *positions)
 {
+    if (RB_UNLIKELY(!positions)) {
+        // A resumed scan skipped the part of the string that an earlier chunk
+        // consumed, so no positions were collected: find every '\' here.
+        return memchr(pe, '\\', stringEnd - pe);
+    }
+
     while (positions->size) {
         positions->size--;
         const char *next_position = positions->positions[0];
@@ -1336,8 +1484,14 @@ ALWAYS_INLINE(static) bool string_scan(JSON_ParserState *state)
     return false;
 }
 
-static VALUE json_parse_escaped_string(JSON_ParserState *state, JSON_ParserConfig *config, bool is_name, const char *start)
+// `resuming` means an earlier chunk already consumed the beginning of the
+// string: the escape positions collected here would not cover it, so the
+// unescape is asked to find them all itself instead.
+static VALUE json_parse_escaped_string(JSON_ParserState *state, JSON_ParserConfig *config, bool is_name, const char *start, bool resuming)
 {
+    // A resumed scan only sees the escapes past the part an earlier chunk
+    // consumed, so instead of collecting that partial list the unescape is asked
+    // to find every '\' itself and this array goes unused.
     const char *backslashes[JSON_MAX_UNESCAPE_POSITIONS];
     JSON_UnescapePositions positions = {
         .size = 0,
@@ -1345,10 +1499,21 @@ static VALUE json_parse_escaped_string(JSON_ParserState *state, JSON_ParserConfi
         .additional_backslashes = 0,
     };
 
+    if (resuming) {
+        // The skipped part was not scanned character by character, so re-enter
+        // the loop on the next '"', '\' or control character rather than on an
+        // arbitrary byte of an escape sequence.
+        if (RB_UNLIKELY(!string_scan(state))) {
+            json_suspend_scan(state, JSON_SCAN_STRING_ESCAPED, state->cursor);
+            return Qundef;
+        }
+    }
+
     do {
         switch (*state->cursor) {
             case '"': {
-                VALUE string = json_string_unescape(state, config, start, state->cursor, is_name, &positions);
+                JSON_UnescapePositions *escape_positions = resuming ? NULL : &positions;
+                VALUE string = json_string_unescape(state, config, start, state->cursor, is_name, escape_positions);
                 state->cursor++;
                 return string;
             }
@@ -1358,6 +1523,16 @@ static VALUE json_parse_escaped_string(JSON_ParserState *state, JSON_ParserConfi
                     positions.size++;
                 } else {
                     positions.additional_backslashes++;
+                }
+
+                // The escaped character is skipped here; it is validated and
+                // decoded when the string is unescaped. If it hasn't arrived
+                // yet, suspend on the '\' so that the next chunk reads it as
+                // part of the escape sequence instead of as plain content.
+                if (RB_UNLIKELY(state->cursor + 1 >= state->end)) {
+                    json_suspend_scan(state, JSON_SCAN_STRING_ESCAPED, state->cursor);
+                    state->cursor = state->end;
+                    return Qundef;
                 }
                 state->cursor++;
                 break;
@@ -1372,15 +1547,30 @@ static VALUE json_parse_escaped_string(JSON_ParserState *state, JSON_ParserConfi
         state->cursor++;
     } while (string_scan(state));
 
+    json_suspend_scan(state, JSON_SCAN_STRING_ESCAPED, state->cursor);
     return Qundef;
 }
 
 ALWAYS_INLINE(static) VALUE json_parse_string(JSON_ParserState *state, JSON_ParserConfig *config, bool is_name)
 {
-    state->cursor++;
-    const char *start = state->cursor;
+    // `state->cursor` points at the opening quote, which a suspended parse
+    // rewinds to; the content scanned so far by earlier chunks is skipped.
+    const char *start = state->cursor + 1;
+
+    if (RB_UNLIKELY(state->scan_kind == JSON_SCAN_STRING || state->scan_kind == JSON_SCAN_STRING_ESCAPED)) {
+        const enum json_scan_kind kind = state->scan_kind;
+        state->scan_kind = JSON_SCAN_NONE;
+        state->cursor = state->start + state->scan_resume;
+
+        if (kind == JSON_SCAN_STRING_ESCAPED) {
+            return json_parse_escaped_string(state, config, is_name, start, true);
+        }
+    } else {
+        state->cursor++;
+    }
 
     if (RB_UNLIKELY(!string_scan(state))) {
+        json_suspend_scan(state, JSON_SCAN_STRING, state->cursor);
         return Qundef;
     }
 
@@ -1390,7 +1580,10 @@ ALWAYS_INLINE(static) VALUE json_parse_string(JSON_ParserState *state, JSON_Pars
         state->cursor++;
     }
     else {
-        string = json_parse_escaped_string(state, config, is_name, start);
+        // A resumed scan can only get here when the '\' is past the content it
+        // skipped, which holds no escapes, so collecting positions from there
+        // still lets the unescape copy that prefix as-is.
+        string = json_parse_escaped_string(state, config, is_name, start, false);
     }
 
     return string;
@@ -1466,60 +1659,104 @@ static inline ssize_t json_parse_digits(JSON_ParserState *state, uint64_t *accum
     return (ssize_t)(state->cursor - start);
 }
 
+// The buffer ended before the number did, or ended where another digit would
+// still be accepted as part of it. When the end of the input is the only
+// problem, remember where the scan stopped so the next chunk can continue from
+// there; `json_parse_number` carries the digits it has accumulated so far.
+static inline VALUE json_number_incomplete(JSON_ParserState *state)
+{
+    if (eos(state)) {
+        json_suspend_scan(state, JSON_SCAN_NUMBER, state->cursor);
+    }
+    return Qundef;
+}
+
 static inline VALUE json_parse_number(JSON_ParserState *state, JSON_ParserConfig *config, bool negative, const char *start, bool resumable)
 {
-    bool integer = true;
-    const char first_digit = *state->cursor;
+    json_number_scan *scan = &state->number;
+    const char *digit_start = start + (negative ? 1 : 0);
+    const char first_digit = digit_start < state->end ? *digit_start : 0;
 
-    // Variables for Ryu optimization - extract digits during parsing
-    int64_t exponent = 0;
-    ssize_t decimal_point_pos = -1;
-    uint64_t mantissa = 0;
-
-    // Parse integer part and extract mantissa digits
-    ssize_t mantissa_digits = json_parse_digits(state, &mantissa);
-
-    if (RB_UNLIKELY((first_digit == '0' && mantissa_digits > 1) || (negative && mantissa_digits == 0))) {
-        return Qundef;
+    if (RB_UNLIKELY(state->scan_kind == JSON_SCAN_NUMBER)) {
+        // An earlier chunk stopped in the middle of this number: carry on from
+        // where its digit scan reached, with the digits it accumulated so far.
+        state->scan_kind = JSON_SCAN_NONE;
+        state->cursor = state->start + state->scan_resume;
+    } else {
+        scan->mantissa = 0;
+        scan->abs_exponent = 0;
+        scan->mantissa_digits = 0;
+        scan->part_digits = 0;
+        scan->decimal_point_pos = -1;
+        scan->negative_exponent = false;
+        scan->phase = JSON_NUMBER_INTEGER;
     }
 
-    // Parse fractional part
-    if (peek(state) == '.') {
-        integer = false;
-        decimal_point_pos = mantissa_digits;  // Remember position of decimal point
-        state->cursor++;
+    // Each block below consumes one part of the number and advances `phase`;
+    // a resumed parse skips the parts that an earlier chunk already consumed.
 
-        ssize_t fractional_digits = json_parse_digits(state, &mantissa);
-        mantissa_digits += fractional_digits;
+    // Parse integer part and extract mantissa digits
+    if (scan->phase == JSON_NUMBER_INTEGER) {
+        scan->mantissa_digits += json_parse_digits(state, &scan->mantissa);
 
-        if (RB_UNLIKELY(!fractional_digits)) {
-            return Qundef;
+        if (RB_UNLIKELY((first_digit == '0' && scan->mantissa_digits > 1) || (negative && scan->mantissa_digits == 0))) {
+            return json_number_incomplete(state);
+        }
+
+        // Parse fractional part
+        if (peek(state) == '.') {
+            scan->decimal_point_pos = scan->mantissa_digits;  // Remember position of decimal point
+            scan->part_digits = 0;
+            scan->phase = JSON_NUMBER_FRACTION;
+            state->cursor++;
+        }
+    }
+
+    if (scan->phase == JSON_NUMBER_FRACTION) {
+        const ssize_t fractional_digits = json_parse_digits(state, &scan->mantissa);
+        scan->mantissa_digits += fractional_digits;
+        scan->part_digits += fractional_digits;
+
+        if (RB_UNLIKELY(!scan->part_digits)) {
+            return json_number_incomplete(state);
         }
     }
 
     // Parse exponent
-    if (rb_tolower(peek(state)) == 'e') {
-        integer = false;
-        state->cursor++;
-
-        bool negative_exponent = false;
-        const char next_char = peek(state);
-        if (next_char == '-' || next_char == '+') {
-            negative_exponent = next_char == '-';
+    if (scan->phase == JSON_NUMBER_INTEGER || scan->phase == JSON_NUMBER_FRACTION) {
+        if (rb_tolower(peek(state)) == 'e') {
+            scan->negative_exponent = false;
+            scan->part_digits = 0;
+            scan->phase = JSON_NUMBER_EXPONENT_SIGN;
             state->cursor++;
         }
+    }
 
-        uint64_t abs_exponent = 0;
-        ssize_t exponent_digits = json_parse_digits(state, &abs_exponent);
+    if (scan->phase == JSON_NUMBER_EXPONENT_SIGN) {
+        const char next_char = peek(state);
+        if (next_char == '-' || next_char == '+') {
+            scan->negative_exponent = next_char == '-';
+            state->cursor++;
+            scan->phase = JSON_NUMBER_EXPONENT;
+        } else if (!eos(state)) {
+            scan->phase = JSON_NUMBER_EXPONENT;
+        }
+        // Otherwise both the sign and the exponent digits may still arrive in a
+        // later chunk: stay in this phase so the sign is examined again.
+    }
 
-        if (RB_UNLIKELY(!exponent_digits)) {
-            return Qundef;
+    int64_t exponent = 0;
+    if (scan->phase == JSON_NUMBER_EXPONENT || scan->phase == JSON_NUMBER_EXPONENT_SIGN) {
+        scan->part_digits += json_parse_digits(state, &scan->abs_exponent);
+
+        if (RB_UNLIKELY(!scan->part_digits)) {
+            return json_number_incomplete(state);
         }
 
-        if (RB_UNLIKELY(exponent_digits >= 20 || abs_exponent > (uint64_t)INT64_MAX)) {
-            exponent = negative_exponent ? INT32_MIN : INT32_MAX;
+        if (RB_UNLIKELY(scan->part_digits >= 20 || scan->abs_exponent > (uint64_t)INT64_MAX)) {
+            exponent = scan->negative_exponent ? INT32_MIN : INT32_MAX;
         } else {
-            exponent = negative_exponent ? -(int64_t)abs_exponent : (int64_t)abs_exponent;
+            exponent = scan->negative_exponent ? -(int64_t)scan->abs_exponent : (int64_t)scan->abs_exponent;
         }
     }
 
@@ -1527,22 +1764,22 @@ static inline VALUE json_parse_number(JSON_ParserState *state, JSON_ParserConfig
     // so the caller will rewind and wait. Decoding it now would build a value
     // -- for a long run of digits, an expensive bignum -- only to discard it,
     // and repeating that on every resumed chunk is quadratic in the number's
-    // length. The digit scan above already advanced the cursor, which is all
-    // the caller needs to detect the incomplete number.
+    // length.
     if (RB_UNLIKELY(resumable && eos(state))) {
+        json_suspend_scan(state, JSON_SCAN_NUMBER, state->cursor);
         return Qundef;
     }
 
-    if (integer) {
-        return json_decode_integer(mantissa, mantissa_digits, negative, start, state->cursor);
+    if (scan->phase == JSON_NUMBER_INTEGER) {
+        return json_decode_integer(scan->mantissa, scan->mantissa_digits, negative, start, state->cursor);
     }
 
     // Adjust exponent based on decimal point position
-    if (decimal_point_pos >= 0) {
-        exponent -= (mantissa_digits - decimal_point_pos);
+    if (scan->decimal_point_pos >= 0) {
+        exponent -= (scan->mantissa_digits - scan->decimal_point_pos);
     }
 
-    return json_decode_float(config, mantissa, mantissa_digits, exponent, negative, start, state->cursor);
+    return json_decode_float(config, scan->mantissa, scan->mantissa_digits, exponent, negative, start, state->cursor);
 }
 
 // How many values (array elements, or interleaved object keys+values) have been
@@ -1711,9 +1948,9 @@ ALWAYS_INLINE(static) bool json_parse_any(JSON_ParserState *state, JSON_ParserCo
             }
 
             case '[': {
-                state->cursor++;
                 // The '[' is consumed but its frame is only pushed below, so a
                 // comment suspending here must resume from the bracket.
+                json_resume_container_scan(state);
                 json_eat_whitespace_resume_at(state, config, true, value_start);
 
                 const char next = peek(state);
@@ -1722,7 +1959,7 @@ ALWAYS_INLINE(static) bool json_parse_any(JSON_ParserState *state, JSON_ParserCo
                     value = json_decode_array(state, config, 0);
                     break;
                 } else if (resumable && eos(state)) {
-                    state->cursor = value_start;
+                    json_suspend_container(state, value_start);
                     return false;
                 }
 
@@ -1742,8 +1979,8 @@ ALWAYS_INLINE(static) bool json_parse_any(JSON_ParserState *state, JSON_ParserCo
             }
 
             case '{': {
-                state->cursor++;
                 // Same as '[': the frame is only pushed below.
+                json_resume_container_scan(state);
                 json_eat_whitespace_resume_at(state, config, true, value_start);
 
                 if (peek(state) == '}') {
@@ -1751,7 +1988,7 @@ ALWAYS_INLINE(static) bool json_parse_any(JSON_ParserState *state, JSON_ParserCo
                     value = json_decode_object(state, config, 0);
                     break;
                 } else if (resumable && eos(state)) {
-                    state->cursor = value_start;
+                    json_suspend_container(state, value_start);
                     return false;
                 }
 
@@ -2434,8 +2671,13 @@ static VALUE cResumableParser_feed(VALUE self, VALUE str)
 
     size_t offset = parser->state.cursor - parser->state.start;
     const size_t remaining = parser->state.end - parser->state.cursor;
+    size_t shifted = 0;
 
     if (!remaining) {
+        // A suspended token is rewound before the end of the buffer, so nothing
+        // can be pending when the whole buffer has been consumed.
+        JSON_ASSERT(parser->state.scan_kind == JSON_SCAN_NONE);
+
         if (parser->buffer) {
             json_str_clear(parser->buffer);
         }
@@ -2455,6 +2697,7 @@ static VALUE cResumableParser_feed(VALUE self, VALUE str)
             memcpy(RSTRING_PTR(new_buffer), old_ptr + consumed, remaining);
             rb_str_set_len(new_buffer, remaining);
             offset = 0;
+            shifted = consumed;
             parser->buffer = new_buffer;
         } else if (consumed > (size / 2) && size >= 512) {
             rb_str_modify(parser->buffer);
@@ -2462,6 +2705,7 @@ static VALUE cResumableParser_feed(VALUE self, VALUE str)
             memmove(old_ptr, old_ptr + consumed, remaining);
             rb_str_set_len(parser->buffer, remaining);
             offset = 0;
+            shifted = consumed;
         }
         rb_str_append(parser->buffer, str);
     }
@@ -2472,6 +2716,13 @@ static VALUE cResumableParser_feed(VALUE self, VALUE str)
     parser->state.start = start;
     parser->state.end = start + len;
     parser->state.cursor = parser->state.start + offset;
+
+    if (parser->state.scan_kind != JSON_SCAN_NONE) {
+        // The positions a suspended scan has to resume from are offsets into the
+        // retained part of the buffer, which drops `shifted` leading bytes.
+        parser->state.scan_resume -= shifted;
+        parser->state.scan_comment -= shifted;
+    }
 
     return self;
 }
@@ -2573,6 +2824,9 @@ static VALUE cResumableParser_parse(VALUE self)
         parser->complete = true; // a parse error is considered complete
     }
 
+    // A document can only be complete when no scan was left suspended.
+    JSON_ASSERT(status || !parser->complete || parser->state.scan_kind == JSON_SCAN_NONE);
+
     parser->parsed_bytes += parser->state.cursor - initial_cursor;
     parser->incomplete_bytes = parser->complete ? 0 : parser->state.end - parser->state.cursor;
 
@@ -2654,6 +2908,7 @@ static VALUE cResumableParser_clear(VALUE self)
     parser->state.name_cache.length = 0;
     parser->state.current_nesting = 0;
     parser->state.in_array = 1;
+    parser->state.scan_kind = JSON_SCAN_NONE;
     parser->state.start = parser->state.cursor = parser->state.end = NULL;
     return self;
 }

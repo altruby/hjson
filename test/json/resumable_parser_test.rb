@@ -412,6 +412,91 @@ class JSONResumageParserTest < Test::Unit::TestCase
     assert_equal '"unterminated string', @parser.rest
   end
 
+  def test_split_at_every_byte
+    # A chunk boundary may fall anywhere: inside an escape sequence, between the
+    # '*' and '/' that close a comment, between the sign of an exponent and its
+    # digits, and so on. Splitting at every single byte must still produce the
+    # same documents as a one-shot parse.
+    [
+      ['"a\\nb\\u00e9\\uD83D\\uDE00\\"\\\\c"', {}, ["a\nb\u00e9\u{1F600}\"\\c"]],
+      ['"\\u0000\\u007f"', {}, ["\u0000\u007f"]],
+      ['[-1.5e-300, 1.5E+300, 1e-0, 0.0] ', {}, [[-1.5e-300, 1.5e+300, 1.0, 0.0]]],
+      ['[3.14159265358979323846264338327950288] ', {}, [[3.141592653589793]]],
+      ['{"a":1}/* c * c */{"b":2}', { allow_comments: true }, [{ "a" => 1 }, { "b" => 2 }]],
+      ['{"a":1}/* c * c */ ', { allow_comments: true }, [{ "a" => 1 }]],
+      ["{\"a\":1}// c\n{\"b\":2}", { allow_comments: true }, [{ "a" => 1 }, { "b" => 2 }]],
+      ['[/*x*/1, /* y */ 2] ', { allow_comments: true }, [[1, 2]]],
+      ['[1, 2, ] ', { allow_trailing_comma: true }, [[1, 2]]],
+    ].each do |doc, opts, expected|
+      assert_equal expected, parse_documents(doc, opts)
+
+      (0..doc.bytesize).each do |split|
+        parser = new_parser(**opts)
+        values = []
+        parser << doc.byteslice(0, split)
+        values << parser.value while parser.parse
+        parser << doc.byteslice(split, doc.bytesize - split)
+        values << parser.value while parser.parse
+        assert_equal expected, values, "#{doc.inspect} split at byte #{split}"
+      end
+    end
+  end
+
+  def test_pending_token_across_buffer_shrink
+    # The parser trims its buffer when most of what it holds has been consumed,
+    # and replaces it when the fed string is frozen. A suspended token's resume
+    # position is kept as an offset so that it follows the bytes it refers to.
+    doc = "[#{'1,' * 300}\"#{'a' * 2000}\"]"
+    expected = [([1] * 300) + ['a' * 2000]]
+
+    [false, true].each do |freeze|
+      [600, 4096].each do |chunk|
+        parser = new_parser
+        values = []
+        offset = 0
+        while offset < doc.bytesize
+          piece = doc.byteslice(offset, chunk)
+          parser << (freeze ? piece.freeze : piece)
+          offset += chunk
+          values << parser.value while parser.parse
+        end
+        values << parser.value while parser.parse
+        assert_equal expected, values, "frozen=#{freeze} chunk=#{chunk}"
+      end
+    end
+  end
+
+  def test_long_tokens_are_not_rescanned
+    # An incomplete token is rewound so that #rest keeps reporting it in full, but
+    # the scanner must remember how far it got: rescanning it from the start on
+    # every chunk makes streaming one long token cost O(n^2 / chunk) CPU. The
+    # bound is deliberately loose; with the scan resuming where it stopped each of
+    # these takes a few milliseconds, while rescanning takes tens of seconds.
+    body = 1024 * 1024
+    chunk = 64
+    budget = 10.0
+
+    [
+      ['["' + ('a' * body) + '"]', {}],
+      ['["' + ('\\n' * (body / 2)) + '"]', {}],
+      ['[1.' + ('1' * body) + ']', {}],
+      ['[' + (' ' * body) + ']', {}],
+      ['[/*' + ('a' * body) + '*/]', { allow_comments: true }],
+      ['//' + ('a' * body) + "\n1", { allow_comments: true }],
+    ].each do |doc, opts|
+      parser = new_parser(**opts)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      offset = 0
+      while offset < doc.bytesize
+        parser << doc.byteslice(offset, chunk)
+        offset += chunk
+        nil while parser.parse
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      assert_operator elapsed, :<, budget, "#{doc[0, 8].inspect}... took #{elapsed.round(2)}s"
+    end
+  end
+
   def test_feed_frozen_multibyte_chunks
     @parser << '{"message":"日本'.freeze
     refute @parser.parse
@@ -740,6 +825,15 @@ class JSONResumageParserTest < Test::Unit::TestCase
     parser = new_parser
     parser << json
     refute(parser.parse, "expected #{json.inspect} not to produce a value")
+  end
+
+  # Parses `json` in a single feed: the reference the split runs compare to.
+  def parse_documents(json, opts)
+    parser = new_parser(**opts)
+    parser << json
+    values = []
+    values << parser.value while parser.parse
+    values
   end
 
   def assert_partial_value(expected, json)
