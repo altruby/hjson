@@ -136,8 +136,8 @@ ALWAYS_INLINE(static) void search_flush(search_state *search)
     // Do not remove this conditional without profiling, specifically escape-heavy text.
     // escape_UTF8_char_basic will advance search->ptr and search->cursor (effectively a search_flush).
     // For back-to-back characters that need to be escaped, specifically for the SIMD code paths, this method
-    // will be called just before calling escape_UTF8_char_basic. There will be no characters to append for
-    // the consecutive characters that need to be escaped. While the fbuffer_append is a no-op if
+    // will be called just before calling escape_UTF8_char_basic. There will be no characters to append for the
+    // consecutive characters that need to be escaped. While the fbuffer_append is a no-op if
     // nothing needs to be flushed, we can save a few memory references with this conditional.
     if (search->ptr > search->cursor) {
         fbuffer_append(search->buffer, search->cursor, search->ptr - search->cursor);
@@ -1659,7 +1659,7 @@ static VALUE cState_space_before(VALUE self)
 /*
  * call-seq: space_before=(space_before)
  *
- * Sets _space_before_ to the string that is used to insert a space before the ':' in JSON objects.
+ * This sets the string that is used to insert a space before the ':' in JSON objects.
  */
 static VALUE cState_space_before_set(VALUE self, VALUE space_before)
 {
