@@ -71,14 +71,6 @@ JSON.generate([
 ]) # => [{"latitude":12323.234,"longitude":435345.233},{"latitude":23434.676,"longitude":159435.324}]
 ```
 
-The state that `#to_json` is handed carries the generator's options, so it has to
-be forwarded the way the example above forwards it. What it returns is
-pre-encoded JSON that is inserted as it is, so it never passes through the
-escaping that `script_safe: true` and `ascii_only: true` configure. A method that
-drops the state - `def to_json(*) = as_json.to_json` is the common one - would
-emit a document that is neither script safe nor ASCII only, so the generator
-refuses that output with a `JSON::GeneratorError` instead of returning it.
-
 If a `#to_json` method isn't defined on the object, `JSON.generate` will fallback to call `#to_s`:
 
 ```ruby
