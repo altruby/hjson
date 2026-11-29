@@ -223,7 +223,7 @@ Florian Frank <mailto:flori@ping.de>
 
 ## License
 
-Ruby License, see https://www.ruby-lang.org/about/license.txt.
+Ruby License, see https://www.ruby-lang.org/en/about/license.txt.
 
 ## Download
 
