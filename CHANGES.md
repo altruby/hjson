@@ -2,6 +2,12 @@
 
 ### Unreleased
 
+* `JSON.generate` (and `#to_json`, `JSON.dump`, `JSON.pretty_generate` and `JSON::State#generate`) now raises
+  `JSON::GeneratorError` when the `#to_json` of an object returns a fragment holding `<script`, `</script`, `<!--` or,
+  with `ascii_only: true`, a non-ASCII byte. Such a fragment is pre-encoded JSON that gets appended as it is, so a
+  `#to_json` that drops the state (eg `def to_json(*) = as_json.to_json`) could return a document less safe than
+  `script_safe: true` / `ascii_only: true` asked for. A `#to_json` that forwards the state, as
+  `JSON::State.from_state(state).generate(...)` does, is unaffected.
 * Fix `JSON::ResumableParser` rescanning an unfinished token from its start on every chunk, which made streaming a
   single long string, number, whitespace run or comment cost CPU quadratic in its length (CWE-407): a resumed parse
   now continues from the last byte it examined instead of starting the token over.
