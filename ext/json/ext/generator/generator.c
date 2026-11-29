@@ -136,8 +136,8 @@ ALWAYS_INLINE(static) void search_flush(search_state *search)
     // Do not remove this conditional without profiling, specifically escape-heavy text.
     // escape_UTF8_char_basic will advance search->ptr and search->cursor (effectively a search_flush).
     // For back-to-back characters that need to be escaped, specifically for the SIMD code paths, this method
-    // will be called just before calling escape_UTF8_char_basic. There will be no characters to append for the
-    // consecutive characters that need to be escaped. While the fbuffer_append is a no-op if
+    // will be called just before calling escape_UTF8_char_basic. There will be no characters to append for
+    // the consecutive characters that need to be escaped. While the fbuffer_append is a no-op if
     // nothing needs to be flushed, we can save a few memory references with this conditional.
     if (search->ptr > search->cursor) {
         fbuffer_append(search->buffer, search->cursor, search->ptr - search->cursor);
@@ -1166,12 +1166,102 @@ static void generate_json_array(FBuffer *buffer, struct generate_json_data *data
     fbuffer_append_char(buffer, ']');
 }
 
+/*
+ * Compares two ASCII characters, ignoring the case of a letter.
+ */
+static inline int ascii_case_equal(char a, char b)
+{
+    return (a | 0x20) == (b | 0x20);
+}
+
+/*
+ * Returns true when a fragment of pre-encoded JSON holds one of the sequences
+ * script_safe escapes: `<script`, `</script` or `<!--`. The two script tags are
+ * matched the way unsafe_html_tag_p matches them, ignoring the case.
+ */
+static int unsafe_script_sequence_p(const char *ptr, long len)
+{
+    long i;
+
+    for (i = 0; i < len; i++) {
+        long remaining;
+
+        if (ptr[i] != '<') {
+            continue;
+        }
+
+        remaining = len - i;
+
+        if (remaining >= 4 && ptr[i + 1] == '!' && ptr[i + 2] == '-' && ptr[i + 3] == '-') {
+            return 1;
+        }
+
+        if (remaining >= 7 &&
+            ascii_case_equal(ptr[i + 1], 's') && ascii_case_equal(ptr[i + 2], 'c') &&
+            ascii_case_equal(ptr[i + 3], 'r') && ascii_case_equal(ptr[i + 4], 'i') &&
+            ascii_case_equal(ptr[i + 5], 'p') && ascii_case_equal(ptr[i + 6], 't')) {
+            return 1;
+        }
+
+        if (remaining >= 8 && ptr[i + 1] == '/' &&
+            ascii_case_equal(ptr[i + 2], 's') && ascii_case_equal(ptr[i + 3], 'c') &&
+            ascii_case_equal(ptr[i + 4], 'r') && ascii_case_equal(ptr[i + 5], 'i') &&
+            ascii_case_equal(ptr[i + 6], 'p') && ascii_case_equal(ptr[i + 7], 't')) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Returns true when a fragment of pre-encoded JSON holds a byte above 0x7f,
+ * which ascii_only would have escaped.
+ */
+static int non_ascii_byte_p(const char *ptr, long len)
+{
+    long i;
+
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)ptr[i] > 0x7f) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 static void generate_json_fallback(FBuffer *buffer, struct generate_json_data *data, VALUE obj)
 {
     VALUE tmp;
     if (rb_respond_to(obj, i_to_json)) {
         tmp = json_call_to_json(data, obj);
         Check_Type(tmp, T_STRING);
+        /*
+         * What #to_json returned is pre-encoded JSON, and it is appended as it
+         * is, so the escaping that script_safe and ascii_only configure is not
+         * applied to it. A #to_json that forwards the state, as
+         * JSON::State.from_state(state) does, leaves nothing to escape; one
+         * that drops it, as `def to_json(*) = as_json.to_json` does, can pass
+         * the bytes those options promise to escape through untouched.
+         *
+         * Refuse such a fragment rather than return a document that is not as
+         * safe as the caller asked for.
+         */
+        if (RB_UNLIKELY(data->state->ascii_only) &&
+            non_ascii_byte_p(RSTRING_PTR(tmp), RSTRING_LEN(tmp))) {
+            raise_generator_error(obj,
+                "%"PRIsVALUE"#to_json returned output that is not ASCII only, but ascii_only is enabled. "
+                "#to_json must forward the state, eg JSON::State.from_state(state).generate(...)",
+                CLASS_OF(obj));
+        }
+        if (RB_UNLIKELY(data->state->script_safe) &&
+            unsafe_script_sequence_p(RSTRING_PTR(tmp), RSTRING_LEN(tmp))) {
+            raise_generator_error(obj,
+                "%"PRIsVALUE"#to_json returned output that is not script safe, but script_safe is enabled. "
+                "#to_json must forward the state, eg JSON::State.from_state(state).generate(...)",
+                CLASS_OF(obj));
+        }
         fbuffer_append_str(buffer, tmp);
     } else {
         generate_json_string(buffer, data, json_to_s(obj));
@@ -1569,7 +1659,7 @@ static VALUE cState_space_before(VALUE self)
 /*
  * call-seq: space_before=(space_before)
  *
- * Sets the string that is used to insert a space before the ':' in JSON objects.
+ * Sets _space_before_ to the string that is used to insert a space before the ':' in JSON objects.
  */
 static VALUE cState_space_before_set(VALUE self, VALUE space_before)
 {
