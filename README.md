@@ -4,6 +4,15 @@
 
 ## Description
 
+**This is a fork of ruby/json:** 
+
+See [CHANGES.md](CHANGES.md) to learn what's different but more or less
+this fork prioritizes security and addresses issues upstream weren't 
+interested in. I eventually stopped reporting issues upstream and I don't
+plan for that to change. This fork is where those issues will be addressed.  
+
+**Original:**
+
 This is an implementation of the JSON specification according to RFC 7159
 http://www.ietf.org/rfc/rfc7159.txt .
 
