@@ -517,6 +517,53 @@ class JSONParserTest < Test::Unit::TestCase
       parse('{"foo":"bar", "baz":"quux"}', symbolize_names: true))
   end
 
+  def test_symbolize_names_with_an_invalid_encoding_key
+    # `rb_str_intern` refuses to intern a String that is not valid in its
+    # encoding and raises EncodingError. The parser is lenient about the encoding
+    # of the document, so a key can still reach the interning step: it must be
+    # reported as a JSON::ParserError, the error JSON.parse documents for input
+    # it cannot parse, rather than leak an EncodingError past a `rescue
+    # JSON::ParserError`.
+    key = "a\xFFb" # not valid UTF-8
+    doc = %({"#{key}": 1})
+
+    assert_raise(JSON::ParserError) { parse(doc, symbolize_names: true) }
+    # The same once the key has been unescaped, and once it is too long to be
+    # looked up in the parser's name cache.
+    assert_raise(JSON::ParserError) { parse(%({"\\u00e9#{key}": 1}), symbolize_names: true) }
+    assert_raise(JSON::ParserError) { parse(%({"#{key}#{key}": 1}), symbolize_names: true) }
+
+    if defined?(JSON::ResumableParser) # Not yet available on JRuby
+      parser = JSON::ResumableParser.new(symbolize_names: true)
+      parser << doc
+      assert_raise(JSON::ParserError) { parser.parse }
+    end
+
+    # Keys that are valid UTF-8 still symbolize.
+    assert_equal({ cafe: 1 }, parse('{"cafe": 1}', symbolize_names: true))
+    assert_equal({ :"café" => 1 }, parse('{"café": 1}', symbolize_names: true))
+    assert_equal({ :"é" => 1 }, parse('{"\\u00e9": 1}', symbolize_names: true))
+  end
+
+  if RUBY_ENGINE != "jruby" # https://github.com/ruby/json/issues/138
+    def test_invalid_encoding_key_without_symbolize_names
+      key = "a\xFFb" # not valid UTF-8
+      doc = %({"#{key}": 1})
+
+      refute_predicate key, :valid_encoding?
+      # The document encoding stays lenient (issue #138), only the Symbol is
+      # refused.
+      assert_equal({ key => 1 }, parse(doc))
+      assert_equal({ key => 1 }, parse(doc, freeze: true))
+
+      error = assert_raise(JSON::ParserError) { parse(doc, symbolize_names: true) }
+      assert_match(/invalid byte sequence in object key/, error.message)
+      assert_predicate error.message, :valid_encoding?
+      assert_equal 1, error.line
+      assert_equal 3, error.column
+    end
+  end
+
   def test_freeze
     assert_predicate parse('{}', freeze: true), :frozen?
     assert_predicate parse('[]', freeze: true), :frozen?

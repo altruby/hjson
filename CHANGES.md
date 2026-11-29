@@ -11,6 +11,9 @@
 * Fix `JSON::ResumableParser` rescanning an unfinished token from its start on every chunk, which made streaming a
   single long string, number, whitespace run or comment cost CPU quadratic in its length (CWE-407): a resumed parse
   now continues from the last byte it examined instead of starting the token over.
+* Fix `JSON.parse` with `symbolize_names: true` letting an `EncodingError` escape, instead of the documented
+  `JSON::ParserError`, when an object key is not valid in its encoding and cannot be converted to a Symbol. The parser
+  is still lenient about the encoding of the document itself, so the same document parses without the option.
 
 ### 2026-11-24 (3.2.0)
 

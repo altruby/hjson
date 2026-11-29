@@ -89,9 +89,27 @@ static inline VALUE build_interned_string(const char *str, const rb_len_t length
 # endif
 }
 
+// `rb_str_intern` refuses to intern a String that is not valid in its encoding
+// and raises EncodingError. The parser is deliberately lenient about the
+// encoding of the document (see https://github.com/ruby/json/issues/138), so an
+// object key can reach the interning step with bytes that are not valid UTF-8:
+// the callers of this predicate report that as a JSON::ParserError instead.
+ALWAYS_INLINE(static) bool json_symbolizable_p(VALUE rstring)
+{
+    return RB_LIKELY(rb_enc_str_coderange(rstring) != ENC_CODERANGE_BROKEN);
+}
+
+// Returns Qundef when the key cannot be converted to a Symbol, so that the
+// caller can report it with the position information it has at hand.
 static inline VALUE build_symbol(const char *str, const rb_len_t length)
 {
-    return rb_str_intern(build_interned_string(str, length));
+    VALUE rstring = build_interned_string(str, length);
+
+    if (RB_UNLIKELY(!json_symbolizable_p(rstring))) {
+        return Qundef;
+    }
+
+    return rb_str_intern(rstring);
 }
 
 static void rvalue_cache_insert_at(rvalue_cache *cache, int index, VALUE rstring)
@@ -196,6 +214,10 @@ static VALUE rsymbol_cache_fetch(rvalue_cache *cache, const char *str, const lon
     }
 
     VALUE rsymbol = build_symbol(str, length);
+
+    if (RB_UNLIKELY(UNDEF_P(rsymbol))) {
+        return Qundef;
+    }
 
     if (cache->length < JSON_RVALUE_CACHE_CAPA) {
         rvalue_cache_insert_at(cache, low, rsymbol);
@@ -790,6 +812,14 @@ NORETURN(static) void raise_syntax_error_at(const char *format, JSON_ParserState
     raise_parse_error_at(format, state, at, false);
 }
 
+// A key can be accepted byte-wise yet not be representable as a Symbol, which is
+// what JSON.parse documents for input it cannot parse. The key's bytes are left
+// out of the message since they are not valid UTF-8.
+NORETURN(static) void raise_invalid_symbol_encoding(JSON_ParserState *state, const char *at)
+{
+    raise_syntax_error_at("invalid byte sequence in object key, cannot be converted to a Symbol", state, at);
+}
+
 /* unicode */
 
 static const signed char digit_values[256] = {
@@ -1047,7 +1077,11 @@ static inline VALUE build_string(const char *start, const char *end, bool intern
 # endif
 
     if (symbolize) {
-      result = rb_str_intern(result);
+        if (RB_UNLIKELY(!json_symbolizable_p(result))) {
+            // The caller reports this, as it knows where the key starts.
+            return Qundef;
+        }
+        result = rb_str_intern(result);
     }
 
     return result;
@@ -1068,20 +1102,24 @@ static inline VALUE json_string_fastpath(JSON_ParserState *state, JSON_ParserCon
     bool symbolize = is_name && config->symbolize_names;
     size_t bufferSize = stringEnd - string;
 
-    if (is_name && state->in_array && RB_LIKELY(json_string_cacheable_p(string, bufferSize))) {
-        VALUE cached_key;
-        if (RB_UNLIKELY(symbolize)) {
-            cached_key = rsymbol_cache_fetch(&state->name_cache, string, bufferSize);
-        } else {
-            cached_key = rstring_cache_fetch(&state->name_cache, string, bufferSize);
-        }
+    VALUE result = Qundef;
 
-        if (RB_LIKELY(cached_key)) {
-            return cached_key;
+    if (is_name && state->in_array && RB_LIKELY(json_string_cacheable_p(string, bufferSize))) {
+        if (RB_UNLIKELY(symbolize)) {
+            result = rsymbol_cache_fetch(&state->name_cache, string, bufferSize);
+        } else {
+            result = rstring_cache_fetch(&state->name_cache, string, bufferSize);
         }
     }
 
-    return build_string(string, stringEnd, intern, symbolize);
+    if (UNDEF_P(result)) {
+        result = build_string(string, stringEnd, intern, symbolize);
+        if (RB_UNLIKELY(UNDEF_P(result))) {
+            raise_invalid_symbol_encoding(state, string);
+        }
+    }
+
+    return result;
 }
 
 #define JSON_MAX_UNESCAPE_POSITIONS 16
@@ -1226,6 +1264,9 @@ NOINLINE(static) VALUE json_string_unescape(JSON_ParserState *state, JSON_Parser
     rb_str_set_len(result, buffer - bufferStart);
 
     if (symbolize) {
+        if (RB_UNLIKELY(!json_symbolizable_p(result))) {
+            raise_invalid_symbol_encoding(state, string);
+        }
         result = rb_str_intern(result);
     } else if (intern) {
         result = rb_str_to_interned_str(result);
