@@ -269,6 +269,35 @@ class JSONGeneratorTest < Test::Unit::TestCase
     JSON
   end
 
+  def test_generate_sort_keys_with_mixed_key_types
+    # Keys are compared by their string form, which is what the generator emits.
+    # Comparing the keys themselves with Array#<=> raised ArgumentError as soon
+    # as a hash mixed key types, which happens as soon as a config hash with
+    # Symbol keys is merged with a parsed request body.
+    assert_equal('{"a":1,"b":2}', generate({ a: 1, "b" => 2 }, sort_keys: true))
+    assert_equal('{"1":"one","b":2}', generate({ 1 => "one", "b" => 2 }, sort_keys: true))
+    assert_equal('{"a":2,"b":1,"c":3}', generate({ b: 1, "a" => 2, c: 3 }, sort_keys: true))
+
+    # Every entry point sorts through the same proc.
+    assert_equal('{"a":1,"b":2}', dump({ a: 1, "b" => 2 }, sort_keys: true))
+    assert_equal('{"a":1,"b":2}', State.new(sort_keys: true).generate({ a: 1, "b" => 2 }))
+    assert_equal('{"a":1,"b":2}', Coder.new(sort_keys: true).dump({ a: 1, "b" => 2 }))
+    assert_equal(<<~'JSON'.chomp, pretty_generate({ a: 1, "b" => 2 }, sort_keys: true))
+      {
+        "a": 1,
+        "b": 2
+      }
+    JSON
+
+    # Lexicographic on the generated keys, whether or not they are strings to
+    # begin with, like the RFC 8785 canonicalization does.
+    assert_equal('{"10":"a","100":"c","9":"b"}', generate({ 9 => "b", 10 => "a", 100 => "c" }, sort_keys: true))
+    assert_equal('{"10":"a","100":"c","9":"b"}', generate({ 9 => "b", 10 => "a", 100 => "c" }, rfc8785: true))
+
+    # Without the option the insertion order is kept.
+    assert_equal('{"a":1,"b":2}', generate({ a: 1, "b" => 2 }))
+  end
+
   def test_generate_sort_keys_with_proc
     reverse = ->(hash) { hash.sort.reverse.to_h }
     json = generate({2=>"a", 1=>"b", 3=>"c"}, sort_keys: reverse)

@@ -14,6 +14,11 @@
 * Fix `JSON.parse` with `symbolize_names: true` letting an `EncodingError` escape, instead of the documented
   `JSON::ParserError`, when an object key is not valid in its encoding and cannot be converted to a Symbol. The parser
   is still lenient about the encoding of the document itself, so the same document parses without the option.
+* Fix `sort_keys: true` raising `ArgumentError` for a hash that mixes key types (eg a `Symbol` and a `String`, as when
+  a config hash is merged with a parsed request body). The default sorting proc now compares keys by their string form,
+  which is the form they are generated as, rather than with `Array#<=>`, which is not defined across types. As a
+  result, keys are now ordered lexicographically even when they are not strings to begin with (eg `10` before `9`),
+  matching the RFC 8785 canonicalization.
 
 ### 2026-11-24 (3.2.0)
 

@@ -103,9 +103,13 @@ module JSON
     end
 
     # The default proc used when the +sort_keys+ generation option is +true+.
-    # It returns a new hash with the entries sorted by their keys.
+    # It returns a new hash with the entries sorted by their keys, compared by
+    # their string form: that is what the keys are generated as, and unlike
+    # comparing the keys themselves with Array#<=> it gives a defined order for a
+    # hash that mixes key types (eg a Symbol with a String) instead of raising
+    # ArgumentError.
     generator::State.default_sort_keys_proc = shareable_lambda(->(hash) {
-      hash.sort.to_h
+      hash.sort_by { |key,| key.to_s }.to_h
     })
 
     # Directly lifted from Gregg Kellogg's json-canonicalization

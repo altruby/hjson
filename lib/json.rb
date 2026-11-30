@@ -411,9 +411,11 @@ require 'json/common'
 #   defaults to the empty \String, <tt>''</tt>.
 # - Option +sort_keys+ (boolean or \Proc) controls whether and how the keys of a
 #   hash are sorted when generating the output; defaults to +false+.
-#   When +true+, keys are sorted lexicographically. When a \Proc, it receives
-#   the entire \Hash and must return a \Hash with its pairs in the desired
-#   order, allowing for arbitrary sort orders.
+#   When +true+, keys are sorted lexicographically by their string form, which is
+#   the form they are generated as, so a hash that mixes key types (eg a \Symbol
+#   and a \String) sorts too. When a \Proc, it receives the entire \Hash and must
+#   return a \Hash with its pairs in the desired order, allowing for arbitrary
+#   sort orders.
 # - Option +rfc8785+ (boolean) controls whether the generated JSON will be canonicalized
 #   as defined in RFC8785.
 #   Integers are converted to Float before formatting and may be rounded.
